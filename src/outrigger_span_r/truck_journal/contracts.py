@@ -10,6 +10,10 @@ class RevisionConflictError(RuntimeError):
     """Raised on optimistic-concurrency revision mismatch during rule weight updates."""
 
 
+class BoardUnavailableError(RuntimeError):
+    """Raised when a ranking board (batch receipt) is unusable while a retraction replay is pending."""
+
+
 @dataclass(frozen=True)
 class RuleRecord:
     """Persisted safety rule generation and active ranking weight vector."""
@@ -39,6 +43,16 @@ class BatchReceipt:
     response_payload: dict[str, Any]
     status: str
     created_at: str
+    board_usable: bool = True
+    corrected_response_payload: dict[str, Any] | None = None
+
+    def active_response_payload(self) -> dict[str, Any]:
+        """Return the corrected post-retraction board when available, otherwise the stored payload."""
+        return (
+            self.corrected_response_payload
+            if self.board_usable and self.corrected_response_payload is not None
+            else self.response_payload
+        )
 
 
 @dataclass(frozen=True)
@@ -63,6 +77,36 @@ class RetractionPlan:
     anchor_revision: int
     anchor_weights: tuple[float, ...]
     remaining_shard_payloads: tuple[dict[str, Any], ...]
+    surviving_entries: tuple["SurvivingShardEntry", ...] = ()
+
+
+@dataclass(frozen=True)
+class SurvivingShardEntry:
+    """A non-retracted shard entry participating in replay, carrying its original batch identity."""
+
+    batch_id: str
+    payload: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ReplayBatchCorrection:
+    """Deterministically replayed response and weights for one batch affected by a retraction."""
+
+    batch_id: str
+    rule_version: str
+    corrected_weights: tuple[float, ...]
+    corrected_response_payload: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class RuleRetractionResult:
+    """Final restored state of one safety rule generation after a shard retraction replay."""
+
+    rule_version: str
+    anchor_revision: int
+    restored_weights: tuple[float, ...]
+    new_revision: int
+    corrections: tuple[ReplayBatchCorrection, ...]
 
 
 @dataclass(frozen=True)

@@ -72,7 +72,15 @@
 
 ### `POST /ladder/shards/retract`
 请求体：`{"shard_id": "shard-brigade-harbor", "reason": "sensor_recalibration"}`。
-标记分片撤回并从锚点检查点重放剩余有效分片，返回 `restored_weights` 与 `new_revision`。
+标记分片撤回并按安全规则代次分别从锚点检查点重放剩余有效分片，返回 `rule_versions`（逐代次的 `anchor_revision`、`new_revision`、`restored_weights` 与 `corrected_boards`）以及当前代次的平铺字段 `restored_weights`、`new_revision`。
+
+撤回语义与并发契约：
+- 撤回对**所有包含该分片的规则代次**生效：每代次的权重与每个受影响批次的榜单都恢复为“原勘察窗逐批提交且从未接收该分片”的洁净运行结果（权重按 10 位小数对齐，榜单逐位一致）。
+- 撤回准备事务会把受影响批次的榜单标记为 `board_usable=false`（状态 `partially_retracted`）。重放期间对这些批次幂等键的重试返回 `503 Service Unavailable`（`code=board_unavailable`，带 `Retry-After: 1`），系统据此判断哪些榜仍可用；未受影响批次的榜单全程可查。
+- 重放完成后受影响榜单在同一事务内切换为 `retraction_corrected` 且 `board_usable=true`，并发查询永远观察不到“恢复一半”的中间态。
+- 用原批号/幂等键重试受影响批次时直接返回修正后的洁净榜单（`idempotent_replay=true`、`retraction_corrected=true`），不重复训练，规则修订号保持不变；修正榜单不再包含被撤回分片的候选。
+- 整批样本均属于被撤回分片的批次，修正后返回空榜单。
+- 对同一分片重复撤回返回 `404 Not Found`（已无有效分片明细）。
 
 ### `POST /ladder/rules`
 请求体：`{"rule_version": "fire-span-v3", "weights": [0.4, -0.5, -0.3, 0.5, 0.25], "expected_revision": 0}`。

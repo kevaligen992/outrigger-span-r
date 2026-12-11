@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlparse
 from .pipeline import OutriggerRankingPipeline
 from .span_scorer import RuleVersionMismatchError
 from .terrain_intake import SurveyWindow
-from .truck_journal import RevisionConflictError
+from .truck_journal import BoardUnavailableError, RevisionConflictError
 
 ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "description": "Service liveness and SQLite WAL status"},
@@ -61,10 +61,12 @@ class OutriggerRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         return
 
-    def _send_json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
+    def _send_json(self, status: HTTPStatus, payload: dict[str, Any], retry_after: int | None = None) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(int(status))
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if retry_after is not None:
+            self.send_header("Retry-After", str(retry_after))
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -121,6 +123,12 @@ class OutriggerRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
         except RevisionConflictError as exc:
             self._send_json(HTTPStatus.CONFLICT, {"error": str(exc), "code": "revision_conflict"})
+        except BoardUnavailableError as exc:
+            self._send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": str(exc), "code": "board_unavailable"},
+                retry_after=1,
+            )
         except RuleVersionMismatchError as exc:
             self._send_json(
                 HTTPStatus.UNPROCESSABLE_ENTITY,

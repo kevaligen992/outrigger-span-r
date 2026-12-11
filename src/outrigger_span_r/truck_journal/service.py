@@ -11,7 +11,18 @@ from typing import Any, Mapping, Sequence
 
 from outrigger_span_r.span_scorer.contracts import ScoringProfile
 
-from .contracts import BatchReceipt, JournalSummary, RetractionPlan, RevisionConflictError, RuleRecord, WeightCheckpoint
+from .contracts import (
+    BatchReceipt,
+    BoardUnavailableError,
+    JournalSummary,
+    ReplayBatchCorrection,
+    RetractionPlan,
+    RevisionConflictError,
+    RuleRecord,
+    RuleRetractionResult,
+    SurvivingShardEntry,
+    WeightCheckpoint,
+)
 
 SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS safety_rules ("
@@ -29,6 +40,12 @@ SCHEMA_SQL = (
     "entry_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT NOT NULL, shard_id TEXT NOT NULL, "
     "rule_version TEXT NOT NULL, base_revision INTEGER NOT NULL, payload_json TEXT NOT NULL, "
     "retracted INTEGER NOT NULL DEFAULT 0, retract_reason TEXT);"
+)
+
+# Columns introduced for shard-retraction availability gating and deterministic board correction.
+_RECEIPT_MIGRATIONS = (
+    "ALTER TABLE batch_receipts ADD COLUMN board_usable INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE batch_receipts ADD COLUMN corrected_response_json TEXT",
 )
 
 
@@ -62,6 +79,11 @@ class TruckJournalService:
             row = self._conn.execute("PRAGMA journal_mode = WAL").fetchone()
             self._conn.execute("PRAGMA synchronous = NORMAL")
             self._conn.executescript(SCHEMA_SQL)
+            existing_cols = {row_col[1] for row_col in self._conn.execute("PRAGMA table_info(batch_receipts)").fetchall()}
+            for ddl in _RECEIPT_MIGRATIONS:
+                column = ddl.split("ADD COLUMN", 1)[1].split()[0]
+                if column not in existing_cols:
+                    self._conn.execute(ddl)
             self._conn.commit()
             return str(row[0]).lower() if row is not None else "memory"
 
@@ -72,11 +94,14 @@ class TruckJournalService:
         )
 
     def _row_to_receipt(self, r: sqlite3.Row) -> BatchReceipt:
+        corrected_raw = r.keys().count("corrected_response_json") and r["corrected_response_json"]
         return BatchReceipt(
             r["batch_id"], r["idempotency_key"], r["rule_version"], int(r["base_revision"]),
             int(r["new_revision"]), int(r["sample_count"]), int(r["active_count"]), r["rational_digest"],
             tuple(float(v) for v in json.loads(r["weights_json"])), json.loads(r["response_json"]),
             r["status"], r["created_at"],
+            bool(r["board_usable"]) if r.keys().count("board_usable") else True,
+            json.loads(corrected_raw) if corrected_raw else None,
         )
 
     def _insert_checkpoint(self, rule_version: str, revision: int, batch_id: str | None, w_json: str, now: str) -> None:
@@ -133,6 +158,24 @@ class TruckJournalService:
             row = self._conn.execute("SELECT * FROM batch_receipts WHERE idempotency_key=?", (idempotency_key,)).fetchone()
             return None if row is None else self._row_to_receipt(row)
 
+    def get_receipt(self, batch_id: str) -> BatchReceipt | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM batch_receipts WHERE batch_id=?", (batch_id,)).fetchone()
+            return None if row is None else self._row_to_receipt(row)
+
+    def get_usable_receipt_by_idempotency(self, idempotency_key: str) -> BatchReceipt | None:
+        """Return a cached receipt whose ranking board is currently safe to serve.
+
+        Receipts whose boards are being rebuilt after a shard retraction raise
+        BoardUnavailableError instead of returning a half-restored or contaminated board.
+        """
+        receipt = self.get_receipt_by_idempotency(idempotency_key)
+        if receipt is not None and not receipt.board_usable:
+            raise BoardUnavailableError(
+                f"Ranking board for batch {receipt.batch_id} is unavailable while shard retraction replay is in progress"
+            )
+        return receipt
+
     def commit_batch(
         self, *, batch_id: str, idempotency_key: str, rule_version: str, expected_revision: int,
         updated_weights: Sequence[float], sample_count: int, active_count: int, rational_digest: str,
@@ -162,7 +205,11 @@ class TruckJournalService:
                 raise RevisionConflictError(f"Concurrent revision update on {rule_version}")
             self._insert_checkpoint(rule_version, next_rev, batch_id, w_json, now)
             self._conn.execute(
-                "INSERT INTO batch_receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'committed', ?)",
+                "INSERT INTO batch_receipts "
+                "(batch_id, idempotency_key, rule_version, base_revision, new_revision, sample_count, "
+                "active_count, rational_digest, weights_json, response_json, status, created_at, "
+                "board_usable, corrected_response_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'committed', ?, 1, NULL)",
                 (batch_id, idempotency_key, rule_version, expected_revision, next_rev, sample_count, active_count, rational_digest, w_json, json.dumps(resp_copy, ensure_ascii=False), now),
             )
             for item in shard_payloads:
@@ -176,36 +223,124 @@ class TruckJournalService:
             return receipt, False
 
     def prepare_shard_retraction(self, shard_id: str, reason: str) -> RetractionPlan:
-        """Mark a brigade shard retracted and return anchor checkpoint + surviving payloads."""
+        """Backward-compatible single-generation view of prepare_shard_retraction_plans."""
+        plans = self.prepare_shard_retraction_plans(shard_id, reason)
+        return plans[0]
+
+    def prepare_shard_retraction_plans(self, shard_id: str, reason: str) -> tuple[RetractionPlan, ...]:
+        """Mark every generation's entries for a shard retracted and gate the affected boards.
+
+        Boards belonging to affected batches are flipped to board_usable=0 inside the
+        same transaction as the shard-entry retraction, so concurrent readers can only
+        observe a board that is either fully valid or explicitly unavailable -- never a
+        half-restored state. One anchor checkpoint and surviving payload set are returned
+        per safety rule generation so every generation can be replayed deterministically.
+        """
         with self._lock:
             rows = self._conn.execute(
-                "SELECT entry_id, batch_id, rule_version, base_revision FROM shard_entries WHERE shard_id=? AND retracted=0 ORDER BY entry_id ASC",
+                "SELECT entry_id, batch_id, shard_id, rule_version, base_revision, payload_json "
+                "FROM shard_entries WHERE shard_id=? AND retracted=0 ORDER BY entry_id ASC",
                 (shard_id,),
             ).fetchall()
             if not rows:
                 raise KeyError(f"No active shard entries found for shard_id={shard_id}")
-            rule_ver = str(rows[0]["rule_version"])
-            earliest_base = min(int(r["base_revision"]) for r in rows)
+
+            rule_versions = tuple(dict.fromkeys(str(r["rule_version"]) for r in rows))
             retracted_batches = tuple(sorted({str(r["batch_id"]) for r in rows}))
-            self._conn.execute("UPDATE shard_entries SET retracted=1, retract_reason=? WHERE shard_id=? AND retracted=0", (reason, shard_id))
-            for b_id in retracted_batches:
-                self._conn.execute("UPDATE batch_receipts SET status='partially_retracted' WHERE batch_id=?", (b_id,))
-            anchor = self._conn.execute(
-                "SELECT revision, weights_json FROM weight_checkpoints WHERE rule_version=? AND revision<=? ORDER BY revision DESC, checkpoint_id DESC LIMIT 1",
-                (rule_ver, earliest_base),
-            ).fetchone()
-            if anchor is None:
-                raise RuntimeError(f"Missing anchor checkpoint for {rule_ver} rev<={earliest_base}")
-            surviving = self._conn.execute(
-                "SELECT payload_json FROM shard_entries WHERE rule_version=? AND base_revision>=? AND retracted=0 ORDER BY entry_id ASC",
-                (rule_ver, int(anchor["revision"])),
-            ).fetchall()
-            self._conn.commit()
-            return RetractionPlan(
-                shard_id, rule_ver, retracted_batches, int(anchor["revision"]),
-                tuple(float(v) for v in json.loads(anchor["weights_json"])),
-                tuple(json.loads(r["payload_json"]) for r in surviving),
+            self._conn.execute(
+                "UPDATE shard_entries SET retracted=1, retract_reason=? WHERE shard_id=? AND retracted=0",
+                (reason, shard_id),
             )
+            for b_id in retracted_batches:
+                self._conn.execute(
+                    "UPDATE batch_receipts SET status='partially_retracted', board_usable=0 WHERE batch_id=?",
+                    (b_id,),
+                )
+            self._conn.commit()
+
+            plans: list[RetractionPlan] = []
+            for rule_ver in rule_versions:
+                rule_rows = [r for r in rows if str(r["rule_version"]) == rule_ver]
+                earliest_base = min(int(r["base_revision"]) for r in rule_rows)
+                anchor = self._conn.execute(
+                    "SELECT revision, weights_json FROM weight_checkpoints "
+                    "WHERE rule_version=? AND revision<=? ORDER BY revision DESC, checkpoint_id DESC LIMIT 1",
+                    (rule_ver, earliest_base),
+                ).fetchone()
+                if anchor is None:
+                    raise RuntimeError(f"Missing anchor checkpoint for {rule_ver} rev<={earliest_base}")
+                surviving = self._conn.execute(
+                    "SELECT batch_id, payload_json FROM shard_entries "
+                    "WHERE rule_version=? AND base_revision>=? AND retracted=0 ORDER BY entry_id ASC",
+                    (rule_ver, int(anchor["revision"])),
+                ).fetchall()
+                entries = tuple(
+                    SurvivingShardEntry(str(s["batch_id"]), json.loads(s["payload_json"])) for s in surviving
+                )
+                plans.append(
+                    RetractionPlan(
+                        shard_id, rule_ver,
+                        tuple(sorted({str(r["batch_id"]) for r in rule_rows})),
+                        int(anchor["revision"]),
+                        tuple(float(v) for v in json.loads(anchor["weights_json"])),
+                        tuple(e.payload for e in entries),
+                        entries,
+                    )
+                )
+            return tuple(plans)
+
+    def finalize_shard_retraction(
+        self,
+        shard_id: str,
+        results: Sequence[RuleRetractionResult],
+        retracted_batches: Sequence[str],
+    ) -> tuple[RuleRecord, ...]:
+        """Atomically persist replayed weights and corrected boards for every generation."""
+        with self._lock:
+            now = _utc_now()
+            corrected_batch_ids = {c.batch_id for result in results for c in result.corrections}
+            for result in results:
+                w_json = json.dumps([float(v) for v in result.restored_weights])
+                self._conn.execute(
+                    "UPDATE safety_rules SET revision=?, weights_json=?, updated_at=? WHERE rule_version=?",
+                    (result.new_revision, w_json, now, result.rule_version),
+                )
+                self._insert_checkpoint(
+                    result.rule_version, result.new_revision, f"retract:{shard_id}", w_json, now
+                )
+                for correction in result.corrections:
+                    corrected_json = json.dumps(correction.corrected_response_payload, ensure_ascii=False)
+                    self._conn.execute(
+                        "UPDATE batch_receipts SET status='retraction_corrected', board_usable=1, "
+                        "weights_json=?, corrected_response_json=? WHERE batch_id=? AND rule_version=?",
+                        (
+                            json.dumps([float(v) for v in correction.corrected_weights]),
+                            corrected_json, correction.batch_id, correction.rule_version,
+                        ),
+                    )
+            # Boards whose entire payload belonged to the retracted shard have no surviving
+            # entries and therefore no replay correction; mark them usable with an empty board.
+            for batch_id in retracted_batches:
+                if batch_id not in corrected_batch_ids:
+                    self._conn.execute(
+                        "UPDATE batch_receipts SET status='retraction_corrected', board_usable=1 "
+                        "WHERE batch_id=? AND board_usable=0",
+                        (batch_id,),
+                    )
+            # Defensive safety net: every affected board must be usable again before commit.
+            still_gated = self._conn.execute(
+                "SELECT COUNT(*) FROM batch_receipts WHERE board_usable=0"
+            ).fetchone()[0]
+            if still_gated:
+                self._conn.rollback()
+                raise RuntimeError("Retraction finalization left gated ranking boards")
+            self._conn.commit()
+            records = []
+            for result in results:
+                record = self.get_rule(result.rule_version)
+                assert record is not None
+                records.append(record)
+            return tuple(records)
 
     def record_rollback_weights(self, rule_version: str, restored_weights: Sequence[float], batch_marker: str) -> RuleRecord:
         """Persist rolled-back / replayed weights after late shard retraction."""

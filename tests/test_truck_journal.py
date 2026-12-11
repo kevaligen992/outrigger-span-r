@@ -132,6 +132,36 @@ class TestTruckJournal(unittest.TestCase):
         self.assertEqual(len(plan.remaining_shard_payloads), 1)
         self.assertEqual(plan.remaining_shard_payloads[0]["shard_id"], "shard-keep")
 
+    def test_prepare_shard_retraction_plans_cover_every_rule_generation(self) -> None:
+        for version, initial in (
+            ("fire-span-v1", (0.35, -0.40, -0.25, 0.45, 0.20)),
+            ("fire-span-v2", (0.42, -0.48, -0.30, 0.50, 0.26)),
+        ):
+            profile = ScoringProfile(version, 0.07, 0.002, 4.0, initial)
+            self.journal.ensure_profile(profile)
+            self.journal.commit_batch(
+                batch_id=f"B-{version}",
+                idempotency_key=f"idem-{version}",
+                rule_version=version,
+                expected_revision=1,
+                updated_weights=tuple(w + 0.01 for w in initial),
+                sample_count=2,
+                active_count=2,
+                rational_digest=f"dig-{version}",
+                response_payload={"batch_id": f"B-{version}"},
+                shard_payloads=[
+                    {"shard_id": "shard-keep", "pad_config_id": "K"},
+                    {"shard_id": "shard-bad", "pad_config_id": "X"},
+                ],
+            )
+        plans = self.journal.prepare_shard_retraction_plans("shard-bad", reason="fp")
+        self.assertEqual({p.rule_version for p in plans}, {"fire-span-v1", "fire-span-v2"})
+        for plan in plans:
+            self.assertEqual(len(plan.remaining_shard_payloads), 1)
+            self.assertEqual(plan.surviving_entries[0].payload["shard_id"], "shard-keep")
+            receipt = self.journal.get_receipt(f"B-{plan.rule_version}")
+            self.assertFalse(receipt.board_usable)
+
     def test_end_to_end_shard_retraction_matches_clean_run_weights(self) -> None:
         cands = generate_synthetic_candidates(site_count=12, rule_version="fire-span-v2", seed=55)
         target_shard = "shard-brigade-west"

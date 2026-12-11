@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .chassis_audit import ChassisAuditService, generate_synthetic_candidates
 from .load_normal import LoadNormalService, NormalizationSpec, load_normalization_specs
@@ -19,7 +21,14 @@ from .terrain_intake import (
     slice_micro_batches,
 )
 from .tilt_veto import TiltVetoService, VetoPolicy, load_veto_policy
-from .truck_journal import RevisionConflictError, RuleRecord, TruckJournalService
+from .truck_journal import (
+    BoardUnavailableError,
+    ReplayBatchCorrection,
+    RevisionConflictError,
+    RuleRecord,
+    RuleRetractionResult,
+    TruckJournalService,
+)
 
 
 def _default_config_dir() -> Path:
@@ -68,10 +77,56 @@ class OutriggerRankingPipeline:
         self.journal = TruckJournalService(db_path=db_path)
         self.audit = ChassisAuditService(self._norm_specs or None, self._scoring_profiles or None, self._veto_policy)
 
+        # Writers (rank commits, rule upserts, retractions) are serialized by _state_lock.
+        # A separate gate mutex guards the retraction counter/epoch so availability checks
+        # never block behind an in-flight retraction: writers fail fast with
+        # BoardUnavailableError while readers rely on the durable board_usable flag.
+        self._state_lock = threading.RLock()
+        self._gate_lock = threading.Lock()
+        self._retraction_cv = threading.Condition(self._gate_lock)
+        self._active_retractions = 0
+        self._retraction_epoch = 0
+
         profiles = list(self._scoring_profiles.values()) or [self.scorer.active_profile()]
         for profile in profiles:
             self.journal.ensure_profile(profile)
         self._sync_scorer_from_journal(default_rule_version)
+
+    @contextmanager
+    def _writer_section(self) -> Iterator[None]:
+        """Serialize mutating operations against in-flight shard retractions.
+
+        If a retraction is already replaying, fail fast with BoardUnavailableError (mapped
+        to HTTP 503 with Retry-After) instead of queuing the writer behind a state whose
+        ranking boards are temporarily unusable.
+        """
+        with self._gate_lock:
+            if self._active_retractions > 0:
+                raise BoardUnavailableError(
+                    "Ranking boards are temporarily unavailable while a shard retraction replay is in progress"
+                )
+        with self._state_lock:
+            # Re-check under the state lock: a retraction may have started in between.
+            with self._gate_lock:
+                if self._active_retractions > 0:
+                    raise BoardUnavailableError(
+                        "Ranking boards are temporarily unavailable while a shard retraction replay is in progress"
+                    )
+            yield
+
+    @contextmanager
+    def _retraction_section(self) -> Iterator[None]:
+        """Exclusive section for shard retraction; other writers fail fast until replay completes."""
+        with self._gate_lock:
+            self._active_retractions += 1
+            self._retraction_epoch += 1
+        try:
+            with self._state_lock:
+                yield
+        finally:
+            with self._gate_lock:
+                self._active_retractions -= 1
+                self._retraction_cv.notify_all()
 
     def close(self) -> None:
         self.journal.close()
@@ -99,16 +154,62 @@ class OutriggerRankingPipeline:
         scales: Sequence[float] | None = None,
     ) -> dict[str, Any]:
         """Register a new safety rule generation or update weights under optimistic lock."""
-        profile = ScoringProfile(rule_version, learning_rate, l2_penalty, grad_clip_norm, tuple(float(w) for w in weights))
-        record = self.journal.upsert_rule_with_lock(profile, expected_revision=expected_revision)
-        self.scorer.register_profile(profile)
-        if baselines is not None and scales is not None:
-            self.normalizer.register_spec(NormalizationSpec(rule_version, tuple(float(b) for b in baselines), tuple(float(s) for s in scales)))
-        elif rule_version not in self._norm_specs:
-            base = self.normalizer.get_spec("fire-span-v2")
-            self.normalizer.register_spec(NormalizationSpec(rule_version, base.baselines, base.scales))
-        self.scorer.switch_rule_version(rule_version, weights=record.weights, revision=record.revision)
-        return asdict(record)
+        with self._writer_section():
+            profile = ScoringProfile(rule_version, learning_rate, l2_penalty, grad_clip_norm, tuple(float(w) for w in weights))
+            record = self.journal.upsert_rule_with_lock(profile, expected_revision=expected_revision)
+            self.scorer.register_profile(profile)
+            if baselines is not None and scales is not None:
+                self.normalizer.register_spec(NormalizationSpec(rule_version, tuple(float(b) for b in baselines), tuple(float(s) for s in scales)))
+            elif rule_version not in self._norm_specs:
+                base = self.normalizer.get_spec("fire-span-v2")
+                self.normalizer.register_spec(NormalizationSpec(rule_version, base.baselines, base.scales))
+            self.scorer.switch_rule_version(rule_version, weights=record.weights, revision=record.revision)
+            return asdict(record)
+
+    def _compute_batch_outcome(
+        self,
+        parsed: Sequence[OutriggerCandidate],
+        *,
+        rule_version: str,
+        micro_batch_size: int,
+        window: SurveyWindow | None,
+    ) -> dict[str, Any]:
+        """Run intake, normalization, veto, exact gradient step, and ranking on one batch."""
+        intake_batch = self.intake.ingest(parsed, window=window)
+        norm_batch = self.normalizer.normalize_batch(
+            intake_batch.samples, rule_version, require_matching_version=True
+        )
+        veto_res = self.veto.evaluate_batch(norm_batch.samples)
+        before_ranked = self.scorer.rank_candidates(norm_batch.samples, veto_res.decisions)
+
+        dec_map = {d.canonical_key: d for d in veto_res.decisions}
+        norm_map = {s.canonical_key: s for s in norm_batch.samples}
+        for chunk in slice_micro_batches(intake_batch.samples, max(1, micro_batch_size)):
+            self.scorer.accumulate_micro_batch(
+                tuple(norm_map[m.canonical_key] for m in chunk),
+                tuple(dec_map[m.canonical_key] for m in chunk),
+            )
+
+        step = self.scorer.apply_accumulated_step()
+        after_ranked = self.scorer.rank_candidates(norm_batch.samples, veto_res.decisions)
+        reconcile = self.audit.reconcile_rankings(before_ranked, after_ranked)
+        return {
+            "intake_batch": intake_batch,
+            "norm_batch": norm_batch,
+            "veto_res": veto_res,
+            "step": step,
+            "reconcile": reconcile,
+            "after_ranked": after_ranked,
+        }
+
+    @staticmethod
+    def _ranked_candidate_payload(it: Any) -> dict[str, Any]:
+        return {
+            "rank": it.rank_position, "incident_id": it.incident_id, "truck_unit": it.truck_unit,
+            "pad_config_id": it.pad_config_id, "shard_id": it.shard_id,
+            "safety_probability": round(it.safety_probability, 8), "effective_weight": it.effective_weight,
+            "veto_status": it.veto_status, "vetoed": it.vetoed, "narrow_alley_preserved": it.narrow_alley_preserved,
+        }
 
     def submit_ranking_batch(
         self,
@@ -131,110 +232,263 @@ class OutriggerRankingPipeline:
         if batch_id is None:
             batch_id = "batch-" + hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()[:12]
 
-        cached = self.journal.get_receipt_by_idempotency(idempotency_key)
-        if cached is not None:
-            return {**cached.response_payload, "idempotent_replay": True}
+        # Availability gate evaluated before the writer lock so concurrent retries fail fast
+        # with BoardUnavailableError (HTTP 503) instead of blocking or receiving a stale,
+        # contaminated board. The epoch re-check under the lock closes the narrow race where
+        # a retraction begins between the early lookup and acquiring the writer lock.
+        epoch_before = self._retraction_epoch
+        early = self.journal.get_usable_receipt_by_idempotency(idempotency_key)
+        if early is not None and epoch_before == self._retraction_epoch:
+            return {**early.active_response_payload(), "idempotent_replay": True}
 
-        rule_rec = self._sync_scorer_from_journal(rule_version)
-        lock_rev = rule_rec.revision if expected_revision is None else int(expected_revision)
-        if lock_rev != rule_rec.revision:
-            raise RevisionConflictError(f"Expected revision {lock_rev} != current {rule_rec.revision}")
+        with self._writer_section():
+            cached = self.journal.get_usable_receipt_by_idempotency(idempotency_key)
+            if cached is not None:
+                return {**cached.active_response_payload(), "idempotent_replay": True}
 
-        intake_batch = self.intake.ingest(parsed, window=window)
-        norm_batch = self.normalizer.normalize_batch(intake_batch.samples, rule_version, require_matching_version=True)
-        veto_res = self.veto.evaluate_batch(norm_batch.samples)
-        before_ranked = self.scorer.rank_candidates(norm_batch.samples, veto_res.decisions)
+            rule_rec = self._sync_scorer_from_journal(rule_version)
+            lock_rev = rule_rec.revision if expected_revision is None else int(expected_revision)
+            if lock_rev != rule_rec.revision:
+                raise RevisionConflictError(f"Expected revision {lock_rev} != current {rule_rec.revision}")
 
-        dec_map = {d.canonical_key: d for d in veto_res.decisions}
-        norm_map = {s.canonical_key: s for s in norm_batch.samples}
-        for chunk in slice_micro_batches(intake_batch.samples, max(1, micro_batch_size)):
-            self.scorer.accumulate_micro_batch(
-                tuple(norm_map[m.canonical_key] for m in chunk),
-                tuple(dec_map[m.canonical_key] for m in chunk),
+            outcome = self._compute_batch_outcome(
+                parsed, rule_version=rule_version, micro_batch_size=micro_batch_size, window=window
+            )
+            intake_batch = outcome["intake_batch"]
+            norm_batch = outcome["norm_batch"]
+            veto_res = outcome["veto_res"]
+            step = outcome["step"]
+            reconcile = outcome["reconcile"]
+            after_ranked = outcome["after_ranked"]
+
+            response_body: dict[str, Any] = {
+                "batch_id": batch_id,
+                "idempotency_key": idempotency_key,
+                "idempotent_replay": False,
+                "rule_version": rule_version,
+                "base_revision": lock_rev,
+                "new_revision": step.new_revision,
+                "micro_batch_size": max(1, micro_batch_size),
+                "survey_window": (
+                    {"start_ms": window.start_ms, "end_ms": window.end_ms} if window is not None else None
+                ),
+                "accepted_count": intake_batch.accepted_count,
+                "dropped_window_count": intake_batch.dropped_before_window + intake_batch.dropped_at_or_after_window,
+                "padded_slots_masked": intake_batch.total_padded_slots_masked,
+                "sentinel_replacements": norm_batch.sentinel_replacements,
+                "vetoed_count": veto_res.vetoed_count,
+                "protected_narrow_alley_count": veto_res.protected_narrow_alley_count,
+                "quarantined_shards": list(veto_res.quarantined_shards),
+                "rational_digest": step.reduction_report.rational_digest,
+                "updated_weights": [round(w, 10) for w in step.updated_weights],
+                "was_grad_clipped": step.was_clipped,
+                "reconciliation": asdict(reconcile),
+                "ranked_candidates": [self._ranked_candidate_payload(it) for it in after_ranked],
+            }
+
+            accepted_keys = {s.canonical_key for s in intake_batch.samples}
+            accepted_payloads = [
+                payload for cand, payload in zip(parsed, canonical_payloads)
+                if (cand.incident_id, cand.truck_unit, cand.pad_config_id, cand.survey_ts_ms) in accepted_keys
+            ]
+            receipt, replayed = self.journal.commit_batch(
+                batch_id=batch_id, idempotency_key=idempotency_key, rule_version=rule_version,
+                expected_revision=lock_rev, updated_weights=step.updated_weights,
+                sample_count=intake_batch.accepted_count, active_count=step.reduction_report.active_count,
+                rational_digest=step.reduction_report.rational_digest, response_payload=response_body,
+                shard_payloads=accepted_payloads,
+            )
+            return {**receipt.active_response_payload(), "idempotent_replay": True} if replayed else response_body
+
+    def _replay_rule_retraction(
+        self,
+        plan: Any,
+        *,
+        on_prepared: Callable[[], None] | None = None,
+    ) -> RuleRetractionResult:
+        """Replay surviving shard batches for one rule generation from its anchor checkpoint.
+
+        A detached scorer is used so the live model state is never exposed mid-replay;
+        each original batch is replayed independently so corrected per-batch boards match
+        a clean run that never received the retracted shard, without retraining any batch twice.
+        """
+        replay_scorer = SpanScorerService(self.scorer.profiles, initial_rule_version=plan.rule_version)
+        replay_scorer.restore_state(plan.rule_version, plan.anchor_weights, plan.anchor_revision)
+
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for entry in plan.surviving_entries:
+            grouped.setdefault(entry.batch_id, []).append(entry.payload)
+
+        corrections: list[ReplayBatchCorrection] = []
+        current_weights = plan.anchor_weights
+        for batch_id in grouped:
+            original = self.journal.get_receipt(batch_id)
+            if original is None or original.rule_version != plan.rule_version:
+                continue
+            micro_batch_size = int(original.response_payload.get("micro_batch_size", 4)) or 4
+            stored_window = original.response_payload.get("survey_window")
+            replay_window = (
+                SurveyWindow(int(stored_window["start_ms"]), int(stored_window["end_ms"]))
+                if isinstance(stored_window, dict) else None
+            )
+            surviving_candidates = [candidate_from_dict(item) for item in grouped[batch_id]]
+
+            intake_batch = self.intake.ingest(surviving_candidates, window=replay_window)
+            norm_batch = self.normalizer.normalize_batch(
+                intake_batch.samples, plan.rule_version, require_matching_version=True
+            )
+            veto_res = self.veto.evaluate_batch(norm_batch.samples)
+            before_ranked = replay_scorer.rank_candidates(norm_batch.samples, veto_res.decisions)
+
+            dec_map = {d.canonical_key: d for d in veto_res.decisions}
+            norm_map = {s.canonical_key: s for s in norm_batch.samples}
+            for chunk in slice_micro_batches(intake_batch.samples, micro_batch_size):
+                replay_scorer.accumulate_micro_batch(
+                    tuple(norm_map[m.canonical_key] for m in chunk),
+                    tuple(dec_map[m.canonical_key] for m in chunk),
+                )
+            step = replay_scorer.apply_accumulated_step()
+            after_ranked = replay_scorer.rank_candidates(norm_batch.samples, veto_res.decisions)
+            reconcile = self.audit.reconcile_rankings(before_ranked, after_ranked)
+            current_weights = step.updated_weights
+
+            original_payload = original.response_payload
+            corrected_payload: dict[str, Any] = {
+                **original_payload,
+                "idempotent_replay": False,
+                "base_revision": original.base_revision,
+                "new_revision": original.new_revision,
+                "micro_batch_size": micro_batch_size,
+                "accepted_count": intake_batch.accepted_count,
+                "sentinel_replacements": norm_batch.sentinel_replacements,
+                "vetoed_count": veto_res.vetoed_count,
+                "protected_narrow_alley_count": veto_res.protected_narrow_alley_count,
+                "quarantined_shards": list(veto_res.quarantined_shards),
+                "rational_digest": step.reduction_report.rational_digest,
+                "updated_weights": [round(w, 10) for w in step.updated_weights],
+                "was_grad_clipped": step.was_clipped,
+                "reconciliation": asdict(reconcile),
+                "ranked_candidates": [self._ranked_candidate_payload(it) for it in after_ranked],
+                "retraction_corrected": True,
+                "retracted_shard_id": plan.shard_id,
+            }
+            corrections.append(
+                ReplayBatchCorrection(batch_id, plan.rule_version, tuple(step.updated_weights), corrected_payload)
             )
 
-        step = self.scorer.apply_accumulated_step()
-        after_ranked = self.scorer.rank_candidates(norm_batch.samples, veto_res.decisions)
-        reconcile = self.audit.reconcile_rankings(before_ranked, after_ranked)
+        # Batches whose payload came entirely from the retracted shard have no surviving
+        # entries: produce an explicit empty-board correction so retries never fall back to
+        # the contaminated stored payload and match a clean run's empty ranking exactly.
+        for batch_id in plan.retracted_batches:
+            if batch_id in grouped:
+                continue
+            original = self.journal.get_receipt(batch_id)
+            if original is None or original.rule_version != plan.rule_version:
+                continue
+            empty_step = replay_scorer.apply_accumulated_step()
+            empty_reconcile = self.audit.reconcile_rankings((), ())
+            corrected_payload = {
+                **original.response_payload,
+                "idempotent_replay": False,
+                "base_revision": original.base_revision,
+                "new_revision": original.new_revision,
+                "accepted_count": 0,
+                "sentinel_replacements": 0,
+                "vetoed_count": 0,
+                "protected_narrow_alley_count": 0,
+                "quarantined_shards": [],
+                "rational_digest": empty_step.reduction_report.rational_digest,
+                "updated_weights": [round(w, 10) for w in current_weights],
+                "was_grad_clipped": False,
+                "reconciliation": asdict(empty_reconcile),
+                "ranked_candidates": [],
+                "retraction_corrected": True,
+                "retracted_shard_id": plan.shard_id,
+            }
+            corrections.append(
+                ReplayBatchCorrection(batch_id, plan.rule_version, tuple(current_weights), corrected_payload)
+            )
 
-        response_body: dict[str, Any] = {
-            "batch_id": batch_id,
-            "idempotency_key": idempotency_key,
-            "idempotent_replay": False,
-            "rule_version": rule_version,
-            "base_revision": lock_rev,
-            "new_revision": step.new_revision,
-            "accepted_count": intake_batch.accepted_count,
-            "dropped_window_count": intake_batch.dropped_before_window + intake_batch.dropped_at_or_after_window,
-            "padded_slots_masked": intake_batch.total_padded_slots_masked,
-            "sentinel_replacements": norm_batch.sentinel_replacements,
-            "vetoed_count": veto_res.vetoed_count,
-            "protected_narrow_alley_count": veto_res.protected_narrow_alley_count,
-            "quarantined_shards": list(veto_res.quarantined_shards),
-            "rational_digest": step.reduction_report.rational_digest,
-            "updated_weights": [round(w, 10) for w in step.updated_weights],
-            "was_grad_clipped": step.was_clipped,
-            "reconciliation": asdict(reconcile),
-            "ranked_candidates": [
-                {
-                    "rank": it.rank_position, "incident_id": it.incident_id, "truck_unit": it.truck_unit,
-                    "pad_config_id": it.pad_config_id, "shard_id": it.shard_id,
-                    "safety_probability": round(it.safety_probability, 8), "effective_weight": it.effective_weight,
-                    "veto_status": it.veto_status, "vetoed": it.vetoed, "narrow_alley_preserved": it.narrow_alley_preserved,
-                }
-                for it in after_ranked
-            ],
-        }
-
-        accepted_keys = {s.canonical_key for s in intake_batch.samples}
-        accepted_payloads = [
-            payload for cand, payload in zip(parsed, canonical_payloads)
-            if (cand.incident_id, cand.truck_unit, cand.pad_config_id, cand.survey_ts_ms) in accepted_keys
-        ]
-        receipt, replayed = self.journal.commit_batch(
-            batch_id=batch_id, idempotency_key=idempotency_key, rule_version=rule_version,
-            expected_revision=lock_rev, updated_weights=step.updated_weights,
-            sample_count=intake_batch.accepted_count, active_count=step.reduction_report.active_count,
-            rational_digest=step.reduction_report.rational_digest, response_payload=response_body,
-            shard_payloads=accepted_payloads,
+        if not grouped:
+            current_weights = plan.anchor_weights
+        current_revision = self.journal.get_rule(plan.rule_version).revision + 1
+        if on_prepared is not None:
+            on_prepared()
+        return RuleRetractionResult(
+            plan.rule_version, plan.anchor_revision, tuple(current_weights), current_revision, tuple(corrections)
         )
-        return {**receipt.response_payload, "idempotent_replay": True} if replayed else response_body
 
-    def retract_brigade_shard(self, shard_id: str, reason: str = "late_survey_retraction") -> dict[str, Any]:
-        """Retract a committed brigade shard and replay surviving shards from anchor checkpoint."""
-        plan = self.journal.prepare_shard_retraction(shard_id=shard_id, reason=reason)
-        self.scorer.restore_state(plan.rule_version, plan.anchor_weights, plan.anchor_revision)
-        replayed_count = 0
-        if plan.remaining_shard_payloads:
-            surviving = [candidate_from_dict(item) for item in plan.remaining_shard_payloads]
-            intake_batch = self.intake.ingest(surviving)
-            norm_batch = self.normalizer.normalize_batch(intake_batch.samples, plan.rule_version)
-            veto_res = self.veto.evaluate_batch(norm_batch.samples)
-            self.scorer.accumulate_micro_batch(norm_batch.samples, veto_res.decisions)
-            replayed_weights = self.scorer.apply_accumulated_step().updated_weights
-            replayed_count = intake_batch.accepted_count
-        else:
-            replayed_weights = plan.anchor_weights
+    def retract_brigade_shard(
+        self,
+        shard_id: str,
+        reason: str = "late_survey_retraction",
+        *,
+        on_prepared: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Retract a committed brigade shard across every rule generation and replay survivors.
 
-        updated_rule = self.journal.record_rollback_weights(plan.rule_version, replayed_weights, f"retract:{shard_id}")
-        self.scorer.restore_state(updated_rule.rule_version, updated_rule.weights, updated_rule.revision)
-        return {
-            "retracted_shard_id": shard_id, "reason": reason, "rule_version": updated_rule.rule_version,
-            "retracted_batches": list(plan.retracted_batches), "anchor_revision": plan.anchor_revision,
-            "surviving_replayed_count": replayed_count, "new_revision": updated_rule.revision,
-            "restored_weights": [round(w, 10) for w in updated_rule.weights],
-        }
+        The whole retraction is an exclusive writer section. Boards are gated in the prepare
+        transaction, replay runs on detached scorers, and all corrected boards plus restored
+        weights become visible atomically in the finalize transaction.
+        """
+        with self._retraction_section():
+            # The prepare transaction flips board_usable=0 while already holding the writer
+            # lock, so any reader that passed the early availability gate has fully released
+            # the journal lock before any board is gated: no stale board can be served after
+            # the retraction window begins.
+            plans = self.journal.prepare_shard_retraction_plans(shard_id=shard_id, reason=reason)
+            retracted_batches = tuple(sorted({b for plan in plans for b in plan.retracted_batches}))
+
+            results: list[RuleRetractionResult] = []
+            for plan in plans:
+                results.append(self._replay_rule_retraction(plan, on_prepared=on_prepared))
+
+            records = self.journal.finalize_shard_retraction(shard_id, results, retracted_batches)
+
+            active_version = self.scorer.state.rule_version
+            record_by_version = {r.rule_version: r for r in records}
+            target_record = record_by_version.get(active_version) or records[-1]
+            self.scorer.restore_state(target_record.rule_version, target_record.weights, target_record.revision)
+
+            return {
+                "retracted_shard_id": shard_id,
+                "reason": reason,
+                "retracted_batches": list(retracted_batches),
+                "rule_versions": [
+                    {
+                        "rule_version": result.rule_version,
+                        "anchor_revision": result.anchor_revision,
+                        "new_revision": result.new_revision,
+                        "restored_weights": [round(w, 10) for w in result.restored_weights],
+                        "corrected_boards": [c.batch_id for c in result.corrections],
+                    }
+                    for result in results
+                ],
+                # Backward-compatible flat fields describing the active generation's outcome.
+                "rule_version": target_record.rule_version,
+                "anchor_revision": next(
+                    r.anchor_revision for r in results if r.rule_version == target_record.rule_version
+                ),
+                "surviving_replayed_count": sum(
+                    len(c.corrected_response_payload.get("ranked_candidates", ())) for r in results for c in r.corrections
+                ),
+                "new_revision": target_record.revision,
+                "restored_weights": [round(w, 10) for w in target_record.weights],
+            }
 
     def get_journal_snapshot(self, limit: int = 20) -> dict[str, Any]:
         """Return current rules, recent receipts, checkpoints, and WAL summary."""
         return {
             "summary": asdict(self.journal.summary()),
+            "retraction_in_progress": self._active_retractions > 0,
             "rules": [asdict(r) for r in self.journal.list_rules()],
             "recent_receipts": [
                 {
                     "batch_id": r.batch_id, "idempotency_key": r.idempotency_key, "rule_version": r.rule_version,
                     "base_revision": r.base_revision, "new_revision": r.new_revision, "sample_count": r.sample_count,
                     "active_count": r.active_count, "rational_digest": r.rational_digest, "status": r.status,
+                    "board_usable": r.board_usable,
+                    "retraction_corrected": r.corrected_response_payload is not None,
                     "created_at": r.created_at,
                 }
                 for r in self.journal.list_receipts(limit=limit)
@@ -267,16 +521,29 @@ class OutriggerRankingPipeline:
         candidates = generate_synthetic_candidates(12, rule_version="fire-span-v2", seed=99)
         target_shard = "shard-brigade-harbor"
         clean_only = [c for c in candidates if c.shard_id != target_shard]
-        first = self.submit_ranking_batch(candidates, batch_id="fault-replay-full", idempotency_key="fault-replay-idem-1")
+        first = self.submit_ranking_batch(
+            candidates, batch_id="fault-replay-full", idempotency_key="fault-replay-idem-1", micro_batch_size=3
+        )
         retracted = self.retract_brigade_shard(target_shard, reason="false_positive_hydrant_sensor")
 
         ref = OutriggerRankingPipeline(db_path=":memory:")
         try:
-            ref_res = ref.submit_ranking_batch(clean_only, batch_id="fault-replay-clean", idempotency_key="fault-replay-clean-idem")
+            ref_res = ref.submit_ranking_batch(
+                clean_only, batch_id="fault-replay-clean",
+                idempotency_key="fault-replay-clean-idem", micro_batch_size=3,
+            )
         finally:
             ref.close()
 
         max_diff = max(abs(a - b) for a, b in zip(retracted["restored_weights"], ref_res["updated_weights"]))
+        # Retry the originally affected batch: it must replay the corrected board without retraining.
+        retried = self.submit_ranking_batch(
+            candidates, batch_id="fault-replay-full", idempotency_key="fault-replay-idem-1", micro_batch_size=3
+        )
+        retry_ranking = [(it["pad_config_id"], it["vetoed"]) for it in retried["ranked_candidates"]]
+        clean_ranking = [(it["pad_config_id"], it["vetoed"]) for it in ref_res["ranked_candidates"]]
+        board_match = retry_ranking == clean_ranking
+        no_retrained_shard = all(it["shard_id"] != target_shard for it in retried["ranked_candidates"])
         return {
             "initial_vetoed": first["vetoed_count"],
             "initial_narrow_alley_preserved": first["protected_narrow_alley_count"],
@@ -285,4 +552,7 @@ class OutriggerRankingPipeline:
             "clean_reference_weights": ref_res["updated_weights"],
             "max_rollback_weight_diff": max_diff,
             "exact_rollback_match": max_diff == 0.0,
+            "retry_board_matches_clean_run": board_match,
+            "retry_excludes_retracted_shard": no_retrained_shard,
+            "retry_idempotent_replay": bool(retried["idempotent_replay"]),
         }

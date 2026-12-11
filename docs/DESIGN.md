@@ -52,7 +52,10 @@ jack_combiner    tilt_veto
 
 ### 3.5 安全规则锁版与 WAL 回滚 (`span_scorer`, `truck_journal`)
 - `SpanScorerService` 将微批缓存绑定到当前 `rule_version`；跨版本样本直接触发 `RuleVersionMismatchError`，调用 `switch_rule_version` 切换代次时强制清空待提交梯度缓存。
-- `TruckJournalService` 基于 SQLite WAL 模式持久化规则版本表、幂等批次表、检查点历史与分片明细；分片撤回时定位最早受影响锚点检查点并重放剩余未撤回分片，使最终权重与从未接收过该分片的洁净运行严格等价。
+- `TruckJournalService` 基于 SQLite WAL 模式持久化规则版本表、幂等批次表、检查点历史与分片明细；分片撤回时为每个受影响规则代次定位最早受影响锚点检查点，使用与在线模型隔离的临时评分器重放剩余未撤回分片，使每代次最终权重及每个受影响批次的榜单与从未接收过该分片的洁净运行严格等价。
+- 撤回采用“门禁—重放—原子切换”三段式：准备事务在同一把写锁内把受影响批次 `board_usable` 置 0 并提交；重放只操作临时评分器，不触碰在线状态；收尾事务一次性写入各代次新权重检查点与每个批次的修正榜单（`retraction_corrected`）并恢复 `board_usable=1`。流水线另维护撤回纪元（epoch）与条件变量，写操作在撤回窗口内快速失败为 `BoardUnavailableError`（HTTP 503 + `Retry-After`），读操作通过持久化门禁位判断榜单可用性，因此并发查询只能看到“完整旧榜（撤回开始前）/ 明确不可用 / 完整修正榜”三种状态，观察不到半恢复态。
+- 修正榜单与批次幂等回执绑定：原批号/幂等键重试命中 `corrected_response_json`，不触发任何新的梯度步进（不重复训练、不增加修订号），且修正榜单剔除被撤回分片候选；整批均被撤回时返回空榜。
+- `batch_receipts` 的 `board_usable`、`corrected_response_json` 列通过启动时的幂等 `ALTER TABLE` 迁移补齐，旧库文件可直接打开。
 
 ## 4. 二期演进路线（可扩展预留）
 

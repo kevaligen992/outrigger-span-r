@@ -80,6 +80,11 @@ class SpanScorerService:
     def register_profile(self, profile: ScoringProfile) -> None:
         self._profiles[profile.rule_version] = profile
 
+    @property
+    def profiles(self) -> dict[str, ScoringProfile]:
+        """Immutable copy of the registered safety-rule scoring profiles."""
+        return dict(self._profiles)
+
     def active_profile(self) -> ScoringProfile:
         return self._profiles[self._state.rule_version]
 
