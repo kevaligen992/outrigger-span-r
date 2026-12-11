@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "outrigger-span-r"
+version = "1.0.0"
+description = "Aerial ladder fire truck hydraulic outrigger terrain span ranking with deterministic micro-batch gradient accumulation."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+outrigger-span-r = "outrigger_span_r.cli:main"

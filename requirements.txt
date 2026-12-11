@@ -1,0 +1,2 @@
+# Zero third-party dependencies: Python 3.11 standard library only.
+# Install nothing; run directly with PYTHONPATH=src python3 -m outrigger_span_r

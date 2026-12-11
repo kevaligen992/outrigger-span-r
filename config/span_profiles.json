@@ -1,0 +1,47 @@
+{
+  "default_rule_version": "fire-span-v2",
+  "profiles": {
+    "fire-span-v1": {
+      "label": "Standard H-Type Municipal Rescue Rule v1",
+      "learning_rate": 0.08,
+      "l2_penalty": 0.002,
+      "grad_clip_norm": 4.0,
+      "initial_weights": [0.35, -0.40, -0.25, 0.45, 0.20],
+      "feature_baselines": {
+        "bearing_kpa": 220.0,
+        "slope_deg": 2.4,
+        "wind_moment_knm": 48.0,
+        "span_ratio": 0.85,
+        "pad_utilization": 0.78
+      },
+      "feature_scales": {
+        "bearing_kpa": 90.0,
+        "slope_deg": 2.2,
+        "wind_moment_knm": 32.0,
+        "span_ratio": 0.22,
+        "pad_utilization": 0.18
+      }
+    },
+    "fire-span-v2": {
+      "label": "High-Rise Asymmetric Terrain Rule v2",
+      "learning_rate": 0.065,
+      "l2_penalty": 0.0025,
+      "grad_clip_norm": 3.5,
+      "initial_weights": [0.42, -0.48, -0.30, 0.50, 0.26],
+      "feature_baselines": {
+        "bearing_kpa": 240.0,
+        "slope_deg": 2.0,
+        "wind_moment_knm": 55.0,
+        "span_ratio": 0.88,
+        "pad_utilization": 0.82
+      },
+      "feature_scales": {
+        "bearing_kpa": 95.0,
+        "slope_deg": 2.0,
+        "wind_moment_knm": 35.0,
+        "span_ratio": 0.20,
+        "pad_utilization": 0.16
+      }
+    }
+  }
+}

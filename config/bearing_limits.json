@@ -1,0 +1,18 @@
+{
+  "sentinel_values": [-999.0, -9999.0, -99999.0],
+  "min_scale_floor": 1e-6,
+  "extreme_abs_ceiling": 1e12,
+  "overturn_thresholds": {
+    "cavity_bearing_kpa": 22.0,
+    "critical_tilt_deg": 8.5,
+    "hard_tilt_veto_deg": 11.0,
+    "max_wind_moment_knm": 260.0,
+    "sensor_spike_zscore": 6.5
+  },
+  "narrow_alley_protection": {
+    "min_solid_bearing_kpa": 120.0,
+    "max_allowed_slope_deg": 4.2,
+    "min_counter_moment_ratio": 1.35,
+    "protected_weight_floor": 0.45
+  }
+}
